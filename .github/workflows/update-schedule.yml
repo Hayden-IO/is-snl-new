@@ -10,6 +10,11 @@ permissions:
   contents: write
   pull-requests: write
 
+# Never let two runs push/merge the update branch at the same time.
+concurrency:
+  group: update-schedule
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
@@ -22,11 +27,36 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Snapshot current schedule
+        run: cp index.html "$RUNNER_TEMP/base.html"
+
       - name: Run updater
         id: update
         run: python scripts/update_schedule.py
 
+      - name: Validate schedule
+        id: validate
+        if: steps.update.outputs.has_changes == 'true'
+        run: |
+          set +e
+          python scripts/validate_schedule.py "$RUNNER_TEMP/base.html" index.html > "$RUNNER_TEMP/validation.txt"
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/validation.txt"
+          if [ "$status" -eq 0 ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            printf '\n\n---\n✅ Automated checks passed; this PR will be merged automatically.\n' >> CHANGES.md
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            {
+              printf '\n\n---\n⚠️ **Automated checks failed, so this PR was not auto-merged.** Please review by hand.\n\n```\n'
+              cat "$RUNNER_TEMP/validation.txt"
+              printf '```\n'
+            } >> CHANGES.md
+          fi
+
       - name: Create pull request
+        id: pr
         if: steps.update.outputs.has_changes == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,6 +81,7 @@ jobs:
           BODY=$(printf '+%s added,\n~%s changed' "$ADDED" "$CHANGED")
           git commit -m "chore(schedule): sync season $SEASON from TVMaze" -m "$BODY"
           git push --force origin "$BRANCH"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
           TITLE="Sync SNL Season $SEASON schedule"
 
@@ -63,6 +94,36 @@ jobs:
               --base main \
               --head "$BRANCH"
           fi
+
+      # Auto-merge only the PR this run just pushed, and only if validation
+      # passed. PRs opened with GITHUB_TOKEN don't trigger other workflows,
+      # so the checks run here rather than in a separate pull_request job.
+      - name: Auto-merge validated update
+        if: steps.validate.outputs.passed == 'true' && steps.pr.outputs.head_sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: chore/snl-schedule-update
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          pr=$(gh pr view "$BRANCH" --json number,author,headRefName,headRefOid,baseRefName,state)
+          echo "$pr"
+          author=$(jq -r '.author.login' <<<"$pr")
+          # gh reports the Actions bot as "app/github-actions"
+          if [[ "$author" != "app/github-actions" && "$author" != "github-actions[bot]" && "$author" != "github-actions" ]]; then
+            echo "::error::PR author is '$author', not github-actions; refusing to auto-merge."
+            exit 1
+          fi
+          jq -e --arg b "$BRANCH" --arg sha "$HEAD_SHA" \
+            '.headRefName == $b and .headRefOid == $sha and .baseRefName == "main" and .state == "OPEN"' \
+            <<<"$pr" > /dev/null || { echo "::error::PR doesn't match this run's push; refusing to auto-merge."; exit 1; }
+          gh pr merge "$BRANCH" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+
+      - name: Flag failed validation
+        if: steps.validate.outputs.passed == 'false' && steps.pr.outputs.head_sha != ''
+        run: |
+          echo "::error::Schedule validation failed; PR left open for manual review."
+          exit 1
 
       - name: Cleanup CHANGES.md
         if: always()
