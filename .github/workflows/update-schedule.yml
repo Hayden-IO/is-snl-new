@@ -106,18 +106,24 @@ jobs:
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
           set -euo pipefail
-          pr=$(gh pr view "$BRANCH" --json number,author,headRefName,headRefOid,baseRefName,state)
-          echo "$pr"
-          author=$(jq -r '.author.login' <<<"$pr")
-          # gh reports the Actions bot as "app/github-actions"
-          if [[ "$author" != "app/github-actions" && "$author" != "github-actions[bot]" && "$author" != "github-actions" ]]; then
-            echo "::error::PR author is '$author', not github-actions; refusing to auto-merge."
+          # Look up the PR by the exact head ref in *this* repo (owner:branch),
+          # so a same-named branch on a fork can never match.
+          number=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=${GITHUB_REPOSITORY_OWNER}:${BRANCH}" --jq '.[0].number // empty')
+          if [[ -z "$number" ]]; then
+            echo "::error::No open PR from $BRANCH; refusing to auto-merge."
             exit 1
           fi
-          jq -e --arg b "$BRANCH" --arg sha "$HEAD_SHA" \
-            '.headRefName == $b and .headRefOid == $sha and .baseRefName == "main" and .state == "OPEN"' \
-            <<<"$pr" > /dev/null || { echo "::error::PR doesn't match this run's push; refusing to auto-merge."; exit 1; }
-          gh pr merge "$BRANCH" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+          jq '{number, author: .user.login, author_id: .user.id, author_type: .user.type, head: .head.label, head_repo: .head.repo.full_name, sha: .head.sha, base: .base.ref, state}' <<<"$pr"
+          # 41898282 is the immutable user id of github-actions[bot]; logins can
+          # change hands, ids can't. Also require the PR to come from this repo
+          # (not a fork) and to point at exactly the commit this run pushed.
+          jq -e --arg b "$BRANCH" --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            .user.id == 41898282 and .user.type == "Bot"
+            and .head.repo.full_name == $repo and .head.ref == $b
+            and .head.sha == $sha and .base.ref == "main" and .state == "open"
+          ' <<<"$pr" > /dev/null || { echo "::error::PR #$number isn't this run's bot PR; refusing to auto-merge."; exit 1; }
+          gh pr merge "$number" --squash --delete-branch --match-head-commit "$HEAD_SHA"
 
       - name: Flag failed validation
         if: steps.validate.outputs.passed == 'false' && steps.pr.outputs.head_sha != ''
