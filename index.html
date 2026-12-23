@@ -95,9 +95,8 @@
 
   /* layout */
   .stage {
-    height: 100dvh;
-    overflow-x: hidden;
-    overflow-y: auto;
+    min-height: 100dvh;
+    overflow-x: clip;
     padding: clamp(36px, 5vh, 56px) clamp(24px, 5vw, 80px);
     display: flex;
     flex-direction: column;
@@ -331,7 +330,7 @@
     .main { justify-content: flex-start; padding-top: 8vh; }
     .bulbs { padding: 0 12px; }
     .bulb { width: 7px; height: 7px; }
-    .answer { font-size: min(clamp(150px, 42vw, 460px), 36vh); }
+    .answer { font-size: min(42vw, 36vh); }
     .detail { padding: 16px 0; border-right: none; border-bottom: 1px solid var(--rule); }
     .detail:last-child { border-bottom: none; }
     .detail-value { font-size: clamp(22px, 6vw, 36px); }
@@ -365,8 +364,9 @@
 
 <script>
   // --- schedule ---------------------------------------------------------
+  // --- SCHEDULE:START (auto-updated by scripts/update_schedule.py) ---
+  const SEASON_END = "2027-05-15";
   const SCHEDULE = [
-    // --- SCHEDULE:START (auto-updated by scripts/update_schedule.py) ---
     { date: "2026-09-26", season: 52, host: "Jalen Brunson", guest: "KATSEYE" },
     { date: "2026-10-03", season: 52, host: "Dakota Johnson", guest: "Turnstile" },
     { date: "2026-10-10", season: 52, host: "Shane Gillis", guest: "Rosalía" },
@@ -376,31 +376,45 @@
     { date: "2026-12-05", season: 52, host: "Amanda Seyfried", guest: "Don Toliver" },
     { date: "2026-12-12", season: 52, host: "Robert De Niro", guest: "Slayyyter" },
     { date: "2026-12-19", season: 52, host: "Timothée Chalamet", guest: "Charli XCX" },
-    // --- SCHEDULE:END ---
+    { date: "2027-01-23", season: 52 },
+    { date: "2027-01-30", season: 52 },
+    { date: "2027-02-06", season: 52 },
+    { date: "2027-02-27", season: 52 },
+    { date: "2027-03-06", season: 52 },
+    { date: "2027-03-13", season: 52 },
+    { date: "2027-04-03", season: 52 },
+    { date: "2027-04-10", season: 52 },
+    { date: "2027-05-01", season: 52 },
+    { date: "2027-05-08", season: 52 },
+    { date: "2027-05-15", season: 52, note: "Season finale" },
   ];
+  // --- SCHEDULE:END ---
 
   // --- helpers ----------------------------------------------------------
   // "This week" = Sunday through Saturday. So checking on Sun-Fri points
   // to the upcoming Saturday; checking on Saturday points to today.
   // (Result: Sunday rolls forward to next week, not back to last night.)
-  function todayInET() {
+  //
+  // The show ends at 1 AM ET, so this clock runs an hour behind Eastern
+  // time. Saturday then lasts until the show is over.
+  function showClock() {
     const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York",
+      timeZone: "America/New_York", hourCycle: "h23",
       year: "numeric", month: "2-digit", day: "2-digit",
-    }).formatToParts(new Date());
+      hour: "2-digit", minute: "2-digit",
+    }).formatToParts(new Date(Date.now() - 60 * 60 * 1000));
     const get = type => parts.find(p => p.type === type).value;
-    return `${get("year")}-${get("month")}-${get("day")}`;
+    return {
+      date: `${get("year")}-${get("month")}-${get("day")}`,
+      time: `${get("hour")}:${get("minute")}`,
+    };
   }
 
-  function thisWeeksSaturday() {
-    const [y, m, d] = todayInET().split("-").map(Number);
+  function saturdayOf(today) {
+    const [y, m, d] = today.split("-").map(Number);
     const dt = new Date(Date.UTC(y, m - 1, d));
     dt.setUTCDate(dt.getUTCDate() + (6 - dt.getUTCDay() + 7) % 7);
     return dt.toISOString().slice(0, 10);
-  }
-
-  function isTodaySaturday() {
-    return todayInET() === thisWeeksSaturday();
   }
 
   function fmtLong(key) {
@@ -474,14 +488,19 @@
   }
 
   // --- render -----------------------------------------------------------
-  let lastRenderedKey = null;
+  let lastRendered = null;
 
   function render() {
-    const key = thisWeeksSaturday();
+    const { date: today, time } = showClock();
+    const key = saturdayOf(today);
+    const isSaturday = today === key;
+    const onAir = isSaturday && time >= "22:30"; // 11:30 PM ET
+
     // Skip work if nothing has changed since last render (e.g. user
     // tabs back into the page on the same day).
-    if (key === lastRenderedKey) return;
-    lastRenderedKey = key;
+    const current = `${today} ${onAir}`;
+    if (current === lastRendered) return;
+    lastRendered = current;
 
     document.getElementById("todayDate").textContent = fmtTopbar(key);
 
@@ -504,8 +523,8 @@
     if (ep) {
       // YES — new episode this Saturday
       stage.classList.remove("season-over");
-      const when = isTodaySaturday()
-        ? "Tonight at 11:30 PM ET"
+      const when = onAir ? "On now until 1 AM ET"
+        : isSaturday ? "Tonight at 11:30 PM ET"
         : `Saturday · ${fmtLong(key)} · 11:30 PM ET`;
       const subText = ep.note ? `★ ${ep.note.toUpperCase()} ★ · ${when}` : when;
       main.append(
@@ -513,14 +532,14 @@
         el("div", { class: "answer" }, "YES."),
         el("div", { class: "subhead" }, subText),
         el("div", { class: "details" },
-          detailCell("Host", ep.host, ep.double),
-          detailCell("Musical Guest", ep.guest, ep.double),
+          detailCell("Host", ep.host ?? "TBA", ep.double),
+          detailCell("Musical Guest", ep.guest ?? "TBA", ep.double),
         ),
       );
       return;
     }
 
-    if (!next) {
+    if (!next && SEASON_END && SEASON_END < key) {
       // Season is over
       stage.classList.add("season-over");
       const seasonLabel = finale?.season ? `Season ${finale.season}` : "Season";
@@ -538,15 +557,29 @@
       return;
     }
 
-    // NO — not new this week, here's when it returns
     stage.classList.remove("season-over");
+
+    if (!next) {
+      // NO — no later episode is listed, but the season isn't over
+      main.append(
+        el("div", { class: "question" }, "Is SNL new this week?"),
+        el("div", { class: "answer no" }, "NO."),
+        el("div", { class: "subhead" }, "On a break"),
+        el("div", { class: "details single" },
+          detailCell("Next Episode", "Date TBA"),
+        ),
+      );
+      return;
+    }
+
+    // NO — not new this week, here's when it returns
     main.append(
       el("div", { class: "question" }, "Is SNL new this week?"),
       el("div", { class: "answer no" }, "NO."),
       el("div", { class: "subhead" }, `Returns ${fmtLong(next.date)}`),
       el("div", { class: "details" },
-        detailCell("Next Host", next.host, next.double),
-        detailCell("Musical Guest", next.guest, next.double),
+        detailCell("Next Host", next.host ?? "TBA", next.double),
+        detailCell("Musical Guest", next.guest ?? "TBA", next.double),
       ),
     );
   }

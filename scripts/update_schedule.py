@@ -6,7 +6,7 @@ The episode `name` field follows one of three formats:
 
   "Host / Musical Guest"   -> standard episode
   "Single Name"            -> double-duty (host == guest)
-  "TBA"                    -> unannounced; skipped
+  "TBA"                    -> unannounced; kept with its date but no host/guest
 
 Existing `note` fields (e.g. "Season finale", "1,000th episode") are
 preserved across updates -- TVMaze does not model these, so they remain
@@ -15,6 +15,7 @@ human-curated.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -38,6 +39,8 @@ CHANGES_MD = REPO_ROOT / "CHANGES.md"
 START_MARKER = "// --- SCHEDULE:START (auto-updated by scripts/update_schedule.py) ---"
 END_MARKER = "// --- SCHEDULE:END ---"
 
+FINALE_NOTE = "Season finale"
+
 
 # ---------- TVMaze fetch & parse ---------------------------------------------
 
@@ -57,8 +60,8 @@ def fetch_seasons() -> list[dict]:
     """Fetch all SNL season metadata from TVMaze.
 
     Each season object includes 'number', 'premiereDate', and 'endDate'.
-    endDate is null until the season is marked as concluded on TVMaze --
-    typically populated within a few days of the actual finale airing.
+    endDate is the planned finale date. It can be filled in months ahead,
+    can move, and is null when TVMaze doesn't know it yet.
     """
     req = urllib.request.Request(
         TVMAZE_SEASONS_URL,
@@ -85,12 +88,19 @@ def season_end_date(seasons: list[dict], number: int) -> str | None:
     return None
 
 
-def latest_season(episodes: list[dict]) -> int:
-    """Highest season number that has at least one airdate."""
-    seasons = {ep["season"] for ep in episodes if ep.get("airdate") and ep.get("season")}
-    if not seasons:
+def current_season(episodes: list[dict], today: dt.date) -> int:
+    """The season still airing, or the latest one if none is.
+
+    TVMaze can list the next season before this one ends, so stay on the
+    earlier season until its last episode has aired. Last night's episode
+    counts as still airing, since the show runs past midnight.
+    """
+    dated = [ep for ep in episodes if ep.get("airdate") and ep.get("season")]
+    if not dated:
         raise RuntimeError("No episodes with airdates found in TVMaze response")
-    return max(seasons)
+    cutoff = (today - dt.timedelta(days=1)).isoformat()
+    airing = [ep["season"] for ep in dated if ep["airdate"] >= cutoff]
+    return min(airing) if airing else max(ep["season"] for ep in dated)
 
 
 def parse_title(title: str | None) -> tuple[str, str, bool] | None:
@@ -120,13 +130,11 @@ def episode_to_entry(ep: dict) -> dict | None:
     season = ep.get("season")
     if not isinstance(season, int):
         return None
-    parsed = parse_title(ep.get("name"))
-    if parsed is None:
-        return None
-    host, guest, double = parsed
-    entry = {"date": airdate, "season": season, "host": host, "guest": guest}
-    if double:
-        entry["double"] = True
+    entry = {"date": airdate, "season": season}
+    if parsed := parse_title(ep.get("name")):
+        entry["host"], entry["guest"], double = parsed
+        if double:
+            entry["double"] = True
     return entry
 
 
@@ -138,7 +146,8 @@ def episode_to_entry(ep: dict) -> dict | None:
 ENTRY_RE = re.compile(r"\{[^{}]*\}")
 
 
-def parse_existing_schedule(html: str) -> list[dict]:
+def parse_existing_schedule(html: str) -> tuple[list[dict], str | None]:
+    """Return (entries, season end date)."""
     block_re = re.compile(
         re.escape(START_MARKER) + r"(.*?)" + re.escape(END_MARKER),
         re.DOTALL,
@@ -157,7 +166,8 @@ def parse_existing_schedule(html: str) -> list[dict]:
             entries.append(json.loads(obj_text))
         except json.JSONDecodeError as e:
             print(f"WARN: could not parse existing entry: {match.group(0)} ({e})")
-    return entries
+    end = re.search(r'SEASON_END = "([^"]*)"', body)
+    return entries, end.group(1) if end else None
 
 
 # ---------- merge ------------------------------------------------------------
@@ -171,16 +181,22 @@ def merge(existing: list[dict], fresh: list[dict], current_season: int) -> list[
         season's episodes are removed in one PR.
       - Fresh values overwrite host / guest / double / season.
       - Existing notes are preserved (TVMaze doesn't track them).
-      - Existing-only entries within the current season are kept.
+      - Existing-only entries within the current season are kept, unless
+        they never had a host: those are planned dates that TVMaze moved.
+      - A host we already know is never replaced by "unannounced".
     """
+    fresh_dates = {e["date"] for e in fresh}
     by_date: dict[str, dict] = {
         e["date"]: dict(e)
         for e in existing
         if e.get("season") == current_season
+        and ("host" in e or e["date"] in fresh_dates)
     }
     for entry in fresh:
         date = entry["date"]
         if date in by_date:
+            if "host" in by_date[date] and "host" not in entry:
+                continue
             preserved_note = by_date[date].get("note")
             # Reset double flag if fresh says no longer double-duty
             by_date[date].pop("double", None)
@@ -190,6 +206,20 @@ def merge(existing: list[dict], fresh: list[dict], current_season: int) -> list[
         else:
             by_date[date] = dict(entry)
     return sorted(by_date.values(), key=lambda e: e["date"])
+
+
+def tag_finale(entries: list[dict], end_date: str | None) -> None:
+    """Note the finale on the episode that airs on the season's end date.
+
+    Clears the note from any other episode, in case the finale moved.
+    """
+    if not end_date:
+        return
+    for e in entries:
+        if e["date"] == end_date:
+            e.setdefault("note", FINALE_NOTE)
+        elif e.get("note") == FINALE_NOTE:
+            del e["note"]
 
 
 def diff(old: list[dict], new: list[dict]) -> tuple[list[dict], list[tuple[dict, dict]], list[dict]]:
@@ -217,13 +247,19 @@ def diff(old: list[dict], new: list[dict]) -> tuple[list[dict], list[tuple[dict,
 
 # ---------- render -----------------------------------------------------------
 
+def names(entry: dict) -> str:
+    """Host and guest for the PR description."""
+    return f"{entry['host']} / {entry['guest']}" if "host" in entry else "TBA"
+
+
 def render_entry(entry: dict) -> str:
     parts = [
         f"date: {json.dumps(entry['date'])}",
         f"season: {json.dumps(entry['season'])}",
-        f"host: {json.dumps(entry['host'], ensure_ascii=False)}",
-        f"guest: {json.dumps(entry['guest'], ensure_ascii=False)}",
     ]
+    if "host" in entry:
+        parts.append(f"host: {json.dumps(entry['host'], ensure_ascii=False)}")
+        parts.append(f"guest: {json.dumps(entry['guest'], ensure_ascii=False)}")
     if entry.get("double"):
         parts.append("double: true")
     if entry.get("note"):
@@ -231,16 +267,21 @@ def render_entry(entry: dict) -> str:
     return "    { " + ", ".join(parts) + " },"
 
 
-def render_block(entries: list[dict]) -> str:
+def render_block(entries: list[dict], season_end: str | None) -> str:
     """Render the schedule block including START/END markers.
 
     The regex substitution captures the existing markers and content
     between them (preserving the indent before START_MARKER), so we
-    only need correct indents for entries and the closing marker.
+    only need correct indents for the lines after it.
     """
-    parts = [START_MARKER]
+    parts = [
+        START_MARKER,
+        f"  const SEASON_END = {json.dumps(season_end)};",
+        "  const SCHEDULE = [",
+    ]
     parts.extend(render_entry(e) for e in entries)
-    parts.append("    " + END_MARKER)
+    parts.append("  ];")
+    parts.append("  " + END_MARKER)
     return "\n".join(parts)
 
 
@@ -248,49 +289,32 @@ def render_block(entries: list[dict]) -> str:
 
 def main() -> int:
     html = INDEX_HTML.read_text(encoding="utf-8")
-    existing = parse_existing_schedule(html)
+    existing, old_end = parse_existing_schedule(html)
 
     episodes = fetch_episodes()
-    season = latest_season(episodes)
+    season = current_season(episodes, dt.datetime.now(dt.timezone.utc).date())
     fresh = [e for e in (episode_to_entry(ep) for ep in episodes if ep.get("season") == season) if e]
 
     if not fresh:
-        print(f"No usable episodes found for season {season} (all TBA?). Nothing to do.")
+        print(f"No usable episodes found for season {season}. Nothing to do.")
         return 0
 
-    # Use the /seasons endpoint to identify the season finale. TVMaze
-    # populates `endDate` once the season is marked as concluded; until
-    # then it's null and we don't tag anything. This avoids the false
-    # positives a "last-known-episode" heuristic produces during hiatuses.
-    finale_date = None
-    try:
-        seasons_data = fetch_seasons()
-        finale_date = season_end_date(seasons_data, season)
-    except Exception as e:
-        print(f"WARN: Failed to fetch /seasons ({e}). Skipping finale detection.")
-
-    if finale_date:
-        for entry in fresh:
-            if entry["date"] == finale_date:
-                entry["note"] = "Season finale"
-                break
-        else:
-            print(
-                f"WARN: /seasons reports endDate={finale_date} for season {season}, "
-                f"but no episode in /episodes matches that date."
-            )
+    # The page needs the end date to tell a break from the end of the
+    # season: both can leave no upcoming episodes listed.
+    season_end = season_end_date(fetch_seasons(), season)
 
     merged = merge(existing, fresh, season)
+    tag_finale(merged, season_end)
     added, changed, removed = diff(existing, merged)
 
-    if not added and not changed and not removed:
+    if not added and not changed and not removed and season_end == old_end:
         print(f"Season {season}: no schedule changes.")
         # Clear any stale CHANGES.md from a prior run
         CHANGES_MD.unlink(missing_ok=True)
         return 0
 
     # Render and replace
-    new_block = render_block(merged)
+    new_block = render_block(merged, season_end)
     block_re = re.compile(
         re.escape(START_MARKER) + r".*?" + re.escape(END_MARKER),
         re.DOTALL,
@@ -318,26 +342,27 @@ def main() -> int:
             lines.append("### Removed")
         for e in removed:
             s = e.get("season", "?")
-            lines.append(f"- **{e['date']}** (S{s}): {e.get('host', '?')} / {e.get('guest', '?')}")
+            lines.append(f"- **{e['date']}** (S{s}): {names(e)}")
         lines.append("")
     if added:
         lines.append("### Added")
         for e in added:
             tag = " (double duty)" if e.get("double") else ""
             note = f" — *{e['note']}*" if e.get("note") else ""
-            lines.append(f"- **{e['date']}**: {e['host']} / {e['guest']}{tag}{note}")
+            lines.append(f"- **{e['date']}**: {names(e)}{tag}{note}")
         lines.append("")
     if changed:
         lines.append("### Changed")
         for old, new in changed:
-            old_label = f"{old.get('host', '?')} / {old.get('guest', '?')}"
-            new_label = f"{new['host']} / {new['guest']}"
             note_change = ""
             if old.get("note") != new.get("note"):
                 old_note = old.get("note") or "(none)"
                 new_note = new.get("note") or "(none)"
                 note_change = f" — note: *{old_note}* → *{new_note}*"
-            lines.append(f"- **{new['date']}**: {old_label} → {new_label}{note_change}")
+            lines.append(f"- **{new['date']}**: {names(old)} → {names(new)}{note_change}")
+        lines.append("")
+    if season_end != old_end:
+        lines.append(f"Season end date: {old_end or 'none'} → {season_end or 'none'}")
         lines.append("")
     lines.append("Review carefully — TVMaze can be edited by anyone.")
 

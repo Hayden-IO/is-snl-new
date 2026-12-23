@@ -10,16 +10,17 @@ Usage:
 
 Checks:
   - Only the SCHEDULE block changed; the rest of index.html is identical.
-  - Every line in the block is a well-formed entry with the expected
-    keys and types (date, season, host, guest, optional double/note).
+  - The block is a season end date plus one well-formed entry per line,
+    with the expected keys and types (date, season, optional note, and
+    either both host and guest or neither if they aren't announced yet).
   - Dates are real, unique, sorted, Saturdays, and within a sane window.
   - Names are non-empty, reasonably short, and contain no characters
     that could break out of the inline <script> (<, >, backtick, etc.).
   - All entries belong to one season, and it is the same season as
     before or exactly one higher (a season rollover).
   - No drastic changes: the block isn't emptied, current-season entries
-    aren't dropped, episodes that already aired aren't rewritten, and
-    the number of added/changed entries stays small.
+    with a host aren't dropped, episodes that already aired aren't
+    rewritten, and the number of added/changed entries stays small.
 """
 
 from __future__ import annotations
@@ -35,7 +36,14 @@ START_MARKER = "// --- SCHEDULE:START (auto-updated by scripts/update_schedule.p
 END_MARKER = "// --- SCHEDULE:END ---"
 
 ALLOWED_KEYS = {"date", "season", "host", "guest", "double", "note"}
-REQUIRED_KEYS = {"date", "season", "host", "guest"}
+REQUIRED_KEYS = {"date", "season"}
+
+# The whole block, exactly as update_schedule.render_block emits it.
+BLOCK_RE = re.compile(
+    r'\n  const SEASON_END = (?:null|"([^"\n]*)");'
+    r"\n  const SCHEDULE = \[\n(.*)  \];\n  ",
+    re.DOTALL,
+)
 
 # One rendered entry per line, exactly as update_schedule.render_entry emits.
 LINE_RE = re.compile(r"^\s*(\{.*\}),\s*$")
@@ -69,9 +77,13 @@ def split_html(html: str, label: str) -> tuple[str, str, str]:
     return html[:start], html[start:end], html[end:]
 
 
-def parse_block(body: str, label: str) -> list[dict]:
+def parse_block(body: str, label: str) -> tuple[list[dict], str | None]:
+    """Return (entries, season end date)."""
+    block = BLOCK_RE.fullmatch(body)
+    if not block:
+        raise ValidationError(f"{label}: SCHEDULE block isn't in the expected format")
     entries = []
-    for n, raw in enumerate(body.splitlines(), 1):
+    for n, raw in enumerate(block.group(2).splitlines(), 1):
         if not raw.strip():
             continue
         m = LINE_RE.match(raw)
@@ -85,7 +97,22 @@ def parse_block(body: str, label: str) -> list[dict]:
         if not isinstance(obj, dict):
             raise ValidationError(f"{label}: entry on line {n} is not an object")
         entries.append(obj)
-    return entries
+    return entries, block.group(1)
+
+
+def check_date(date: object, tag: str, today: dt.date) -> tuple[dt.date | None, list[str]]:
+    if not isinstance(date, str) or not DATE_RE.match(date):
+        return None, [f"{tag}: bad date {date!r}"]
+    try:
+        d = dt.date.fromisoformat(date)
+    except ValueError:
+        return None, [f"{tag}: not a real date"]
+    errs = []
+    if d < today - dt.timedelta(days=PAST_WINDOW_DAYS):
+        errs.append(f"{tag}: more than {PAST_WINDOW_DAYS} days in the past")
+    if d > today + dt.timedelta(days=FUTURE_WINDOW_DAYS):
+        errs.append(f"{tag}: more than {FUTURE_WINDOW_DAYS} days in the future")
+    return d, errs
 
 
 def check_entry(e: dict, today: dt.date) -> list[str]:
@@ -97,28 +124,21 @@ def check_entry(e: dict, today: dt.date) -> list[str]:
     if extra := keys - ALLOWED_KEYS:
         errs.append(f"{tag}: unexpected keys {sorted(extra)}")
 
-    date = e.get("date")
-    if not isinstance(date, str) or not DATE_RE.match(date):
-        errs.append(f"{tag}: bad date {date!r}")
-    else:
-        try:
-            d = dt.date.fromisoformat(date)
-        except ValueError:
-            errs.append(f"{tag}: not a real date")
-        else:
-            if d.weekday() != 5:
-                errs.append(f"{tag}: not a Saturday")
-            if d < today - dt.timedelta(days=PAST_WINDOW_DAYS):
-                errs.append(f"{tag}: more than {PAST_WINDOW_DAYS} days in the past")
-            if d > today + dt.timedelta(days=FUTURE_WINDOW_DAYS):
-                errs.append(f"{tag}: more than {FUTURE_WINDOW_DAYS} days in the future")
+    d, date_errs = check_date(e.get("date"), tag, today)
+    errs.extend(date_errs)
+    if d and d.weekday() != 5:
+        errs.append(f"{tag}: not a Saturday")
 
     season = e.get("season")
     if not isinstance(season, int) or isinstance(season, bool) or not 1 <= season <= 200:
         errs.append(f"{tag}: bad season {season!r}")
 
+    if ("host" in e) != ("guest" in e):
+        errs.append(f"{tag}: has only one of host and guest")
     for field in ("host", "guest"):
-        v = e.get(field)
+        if field not in e:
+            continue
+        v = e[field]
         if not isinstance(v, str) or not v.strip():
             errs.append(f"{tag}: empty {field}")
             continue
@@ -133,6 +153,8 @@ def check_entry(e: dict, today: dt.date) -> list[str]:
 
     if "double" in e and e["double"] is not True:
         errs.append(f"{tag}: double must be true when present")
+    if "double" in e and "host" not in e:
+        errs.append(f"{tag}: double without a host")
     host, guest = e.get("host"), e.get("guest")
     if isinstance(host, str) and isinstance(guest, str):
         same = host.lower() == guest.lower()
@@ -156,14 +178,16 @@ def validate(base_html: str, new_html: str, today: dt.date) -> list[str]:
     if base_before != new_before or base_after != new_after:
         errs.append("index.html changed outside the SCHEDULE block")
 
-    old = parse_block(base_body, "base")
-    new = parse_block(new_body, "new")
+    old, _ = parse_block(base_body, "base")
+    new, season_end = parse_block(new_body, "new")
 
     if not new:
         return errs + ["new schedule is empty"]
 
     for e in new:
         errs.extend(check_entry(e, today))
+    if season_end is not None:
+        errs.extend(check_date(season_end, "season end", today)[1])
     if errs:
         return errs
 
@@ -172,6 +196,8 @@ def validate(base_html: str, new_html: str, today: dt.date) -> list[str]:
         errs.append("duplicate dates in schedule")
     if dates != sorted(dates):
         errs.append("schedule is not sorted by date")
+    if season_end is not None and season_end < min(dates):
+        errs.append("season ends before its first episode")
 
     seasons = {e["season"] for e in new}
     if len(seasons) != 1:
@@ -183,11 +209,14 @@ def validate(base_html: str, new_html: str, today: dt.date) -> list[str]:
     old_by_date = {e["date"]: e for e in old}
     new_by_date = {e["date"]: e for e in new}
     added = [d for d in new_by_date if d not in old_by_date]
-    removed = [d for d in old_by_date if d not in new_by_date]
+    # A date with no host yet is only planned, so it may move or go away.
+    removed = [d for d in old_by_date if d not in new_by_date and "host" in old_by_date[d]]
     changed = [
         d for d in new_by_date
         if d in old_by_date and old_by_date[d] != new_by_date[d]
     ]
+    announced = [d for d in changed if "host" not in old_by_date[d] and "host" in new_by_date[d]]
+    lost_host = [d for d in changed if "host" in old_by_date[d] and "host" not in new_by_date[d]]
 
     rollover = old_season is not None and new_season == old_season + 1
     if old_season is not None and new_season not in (old_season, old_season + 1):
@@ -200,13 +229,16 @@ def validate(base_html: str, new_html: str, today: dt.date) -> list[str]:
     else:
         if removed:
             errs.append(f"entries removed from the current season: {removed}")
-        if len(new) < len(old):
-            errs.append(f"schedule shrank from {len(old)} to {len(new)} entries")
+    if lost_host:
+        errs.append(f"entries lost their host: {lost_host}")
 
-    if len(added) > MAX_ADDED:
-        errs.append(f"{len(added)} entries added (limit {MAX_ADDED})")
-    if len(changed) > MAX_CHANGED:
-        errs.append(f"{len(changed)} entries changed (limit {MAX_CHANGED})")
+    # Announcing a host fills in a planned date, so it counts as an addition.
+    n_added = len(added) + len(announced)
+    n_changed = len(changed) - len(announced)
+    if n_added > MAX_ADDED:
+        errs.append(f"{n_added} entries added (limit {MAX_ADDED})")
+    if n_changed > MAX_CHANGED:
+        errs.append(f"{n_changed} entries changed (limit {MAX_CHANGED})")
 
     settled = (today - dt.timedelta(days=AIRED_GRACE_DAYS)).isoformat()
     for d in changed:
